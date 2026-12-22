@@ -1,16 +1,26 @@
-# VERSION: 1.2
-# AUTHORS: LightDestory (https://github.com/LightDestory)
+# VERSION: 2.0
+# AUTHORS: LightDestory (https://github.com/LightDestory), updated for bitsearch.eu API
 
-import re
-from time import sleep
-from datetime import datetime
+import datetime
+import json
+from urllib.parse import quote, unquote
 
 from helpers import retrieve_url
 from novaprinter import prettyPrinter
 
 
-class bitsearch(object):
-    url = "https://bitsearch.to/"
+_DEFAULT_TRACKERS = (
+    "&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"
+    "&tr=udp%3A%2F%2Fopen.stealth.si%3A80%2Fannounce"
+    "&tr=udp%3A%2F%2Ftracker.torrent.eu.org%3A451%2Fannounce"
+    "&tr=udp%3A%2F%2Fopen.demonii.com%3A1337%2Fannounce"
+)
+
+
+class bitsearch:
+    """qBittorrent search plugin for bitsearch.eu JSON API."""
+
+    url = "https://bitsearch.eu"
     name = "BitSearch"
     supported_categories = {
         "all": "",
@@ -23,78 +33,57 @@ class bitsearch(object):
         "books": "9",
     }
 
-    class HTMLParser:
-        def __init__(self, url):
-            self.url = url
-            self.noTorrents = False
-
-        def feed(self, html):
-            self.noTorrents = False
-            torrents = self.__findTorrents(html)
-            resultSize = len(torrents)
-            if resultSize == 0:
-                self.noTorrents = True
-                return
-            for torrent in range(resultSize):
-                data = {
-                    "link": torrents[torrent][0],
-                    "name": torrents[torrent][1],
-                    "size": torrents[torrent][2],
-                    "seeds": torrents[torrent][3],
-                    "leech": torrents[torrent][4],
-                    "engine_url": self.url,
-                    "desc_link": torrents[torrent][5],
-                    "pub_date": torrents[torrent][6],
-                }
-                prettyPrinter(data)
-
-        def __findTorrents(self, html):
-            torrents = []
-            trs = re.findall(
-                r"<div class=\"bg-white rounded-lg shadow-sm border border-gray-200 p-6 hover:shadow-md transition duration-150 ease-in-out\">.+?</div>\s?<\!-- Mobile",
-                html,
-            )
-            for tr in trs:
-                url_titles = re.search(
-                    r".+?href=\"(.+?)\".+?\">\s?(.+?) </a>.+?([0-9\,\.]+ (TB|GB|MB|KB)).+?i> <span>(.+?)</span>.+?medium\">([0-9\,\.]+).+?medium\">([0-9\,\.]+).+?href=\"(magnet.+?)\"",
-                    tr,
-                )
-                if url_titles:
-                    generic_url = "{0}{1}".format(self.url[:-1], url_titles.group(1))
-                    try:
-                        timestamp = int(
-                            datetime.strptime(url_titles.group(5), "%m/%d/%Y").timestamp()
-                        )
-                    except (ValueError, OverflowError):
-                        timestamp = -1
-                    torrent_data = [
-                        url_titles.group(8),
-                        url_titles.group(2),
-                        url_titles.group(3),
-                        url_titles.group(6),
-                        url_titles.group(7),
-                        generic_url,
-                        timestamp,
-                    ]
-                    torrents.append(torrent_data)
-            return torrents
-
-    def download_torrent(self, download_url):
+    def download_torrent(self, download_url: str) -> None:
         print(download_url + " " + download_url)
 
-    def search(self, what, cat="all"):
-        what = what.replace("%20", "+")
-        cat = "" if cat == "all" else f"&category={self.supported_categories[cat]}"
-        parser = self.HTMLParser(self.url)
-        current_page = 1
-        max_pages = 50
-        while current_page <= max_pages:
-            url = "{0}search?q={1}&page={2}{3}&sortBy=relevance".format(
-                self.url, what, current_page, cat
-            )
-            html = re.sub(r"\s+", " ", retrieve_url(url)).strip()
-            parser.feed(html)
-            if parser.noTorrents:
+    @staticmethod
+    def _parse_iso_ts(value: object) -> int:
+        if not isinstance(value, str) or not value:
+            return -1
+        try:
+            iso = value[:-1] + "+00:00" if value.endswith("Z") else value
+            return int(datetime.datetime.fromisoformat(iso).timestamp())
+        except ValueError:
+            return -1
+
+    def search(self, what: str, cat: str = "all") -> None:
+        query = quote(unquote(what).strip())
+        cat_id = self.supported_categories.get(cat.lower(), "")
+        cat_param = f"&category={cat_id}" if cat_id else ""
+
+        for page in range(1, 4):
+            api_url = f"{self.url}/api/v1/search?q={query}&page={page}&limit=50{cat_param}"
+            raw = retrieve_url(api_url)
+            if not raw:
                 break
-            current_page += 1
-            sleep(3)
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                break
+
+            results = payload.get("results") or []
+            if not results:
+                break
+
+            for item in results:
+                infohash = item.get("infohash")
+                title = item.get("title")
+                item_id = item.get("id")
+                if not infohash or not title:
+                    continue
+                size_bytes = item.get("size")
+                prettyPrinter(
+                    {
+                        "link": f"magnet:?xt=urn:btih:{infohash}&dn={quote(title)}{_DEFAULT_TRACKERS}",
+                        "name": title,
+                        "size": f"{size_bytes} B" if isinstance(size_bytes, int) and size_bytes > 0 else "-1",
+                        "seeds": int(item["seeders"]) if item.get("seeders") is not None else -1,
+                        "leech": int(item["leechers"]) if item.get("leechers") is not None else -1,
+                        "engine_url": self.url,
+                        "desc_link": f"{self.url}/torrent/{item_id}" if item_id else self.url,
+                        "pub_date": self._parse_iso_ts(item.get("createdAt") or item.get("updatedAt")),
+                    }
+                )
+
+            if len(results) < 50:
+                break
