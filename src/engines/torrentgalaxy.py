@@ -1,100 +1,89 @@
-# VERSION: 1.0
+# VERSION: 1.1
 # AUTHORS: LightDestory (https://github.com/LightDestory)
+# CONTRIBUTORS: Community update for torrentgalaxy.one
 
-
+import datetime
+import html
 import re
-from helpers import download_file, retrieve_url
+from urllib.parse import quote, unquote
+
+from helpers import retrieve_url
 from novaprinter import prettyPrinter
-from time import sleep
-from datetime import datetime
 
 
-class torrentgalaxy(object):
-    url = "https://torrentgalaxy.one/"
+class torrentgalaxy:
+    """qBittorrent search plugin for torrentgalaxy.one."""
+
+    url = "https://torrentgalaxy.one"
     name = "TorrentGalaxy"
     supported_categories = {
         "all": "",
-        "movies": "Movies",
-        "tv": "TV",
-        "music": "Music",
-        "games": "Games",
-        "anime": "Anime",
-        "software": "Apps",
-        "books": "Books",
+        "movies": "category:Movies:",
+        "tv": "category:TV:",
+        "music": "category:Music:",
+        "games": "category:Games:",
+        "anime": "category:Anime:",
+        "software": "category:Apps:",
+        "books": "category:Books:",
     }
 
-    class HTMLParser:
-        def __init__(self, url):
-            self.url = url
-            self.noTorrents = False
+    _ROW_SPLIT = re.compile(r'<div class=["\']tgxtablerow\b')
+    _TITLE_RE = re.compile(
+        r'<a[^>]*class=["\']txlight["\'][^>]*title=["\']([^"\']+)["\'][^>]*href=["\'](/post-detail/[^"\']+)["\']',
+        re.S,
+    )
+    _MAGNET_RE = re.compile(r'href=["\'](magnet:\?xt=[^"\']+)["\']')
+    _SIZE_RE = re.compile(r'<span[^>]*badge-secondary[^>]*>([^<]+)</span>')
+    _PEERS_RE = re.compile(
+        r'Seeders/Leechers["\'][^>]*>\s*\[<font[^>]*><b>(\d+)</b></font>/<font[^>]*><b>(\d+)</b></font>\]',
+        re.S,
+    )
+    _DATE_RE = re.compile(r'<small class=["\']added-date["\']>([^<]+)</small>')
 
-        def feed(self, html):
-            self.noTorrents = False
-            torrents = self.__findTorrents(html)
-            if len(torrents) == 0:
-                self.noTorrents = True
-                return
-            for torrent in range(len(torrents)):
-                data = {
-                    "link": torrents[torrent][0],
-                    "name": torrents[torrent][1],
-                    "size": torrents[torrent][2],
-                    "seeds": torrents[torrent][3],
-                    "leech": torrents[torrent][4],
+    def download_torrent(self, info: str) -> None:
+        print(info + " " + info)
+
+    def _parse_date(self, raw: str) -> int:
+        text = raw.strip()
+        try:
+            return int(datetime.datetime.strptime(text, "%d/%m/%y %H:%M").timestamp())
+        except ValueError:
+            return -1
+
+    def _parse_page(self, html_text: str) -> int:
+        chunks = self._ROW_SPLIT.split(html_text)
+        count = 0
+        for row in chunks[1:]:
+            magnet_m = self._MAGNET_RE.search(row)
+            title_m = self._TITLE_RE.search(row)
+            if not magnet_m or not title_m:
+                continue
+
+            size_m = self._SIZE_RE.search(row)
+            peers_m = self._PEERS_RE.search(row)
+            date_m = self._DATE_RE.search(row)
+
+            prettyPrinter(
+                {
+                    "link": html.unescape(magnet_m.group(1)),
+                    "name": html.unescape(title_m.group(1).strip()),
+                    "size": size_m.group(1).replace("\xa0", " ").strip() if size_m else "-1",
+                    "seeds": int(peers_m.group(1)) if peers_m else -1,
+                    "leech": int(peers_m.group(2)) if peers_m else -1,
                     "engine_url": self.url,
-                    "desc_link": torrents[torrent][5],
-                    "pub_date": torrents[torrent][6],
+                    "desc_link": self.url + title_m.group(2),
+                    "pub_date": self._parse_date(date_m.group(1)) if date_m else -1,
                 }
-                prettyPrinter(data)
-
-        def __findTorrents(self, html):
-            torrents = []
-            trs = re.findall(
-                r"<div class=\"tgxtablerow txlight\".+?</table>\s?</div>", html
             )
-            for tr in trs:
-                url_titles = re.search(
-                    r"<b>(.+?)</b>.+?href=\"(.+?)\".+?([0-9\,\.]+ (?:TB|GB|MB|KB)).+?green\".+?([0-9.,]+).+?>([0-9.,]+)",
-                    tr,
-                )
-                if url_titles:
-                    # Get Unix timestamp if possible using datetime.timestamp() function, otherwise set it to -1
-                    timestamp = -1
-                    generic_url = "{0}{1}".format(self.url[:-1], url_titles.group(2))
-                    torrent_data = [
-                        generic_url,
-                        url_titles.group(1),
-                        url_titles.group(3),
-                        url_titles.group(4),
-                        url_titles.group(5),
-                        generic_url,
-                        timestamp,
-                    ]
-                    torrents.append(torrent_data)
-            return torrents
+            count += 1
+        return count
 
-    def download_torrent(self, info):
-        torrent_page = re.sub(r"\s+", " ", retrieve_url(info)).strip()
-        download_link = re.search(
-            r"href=\"(https?://itorrents.+?)\?.+?\"", torrent_page
-        )
-        if download_link:
-            print(download_file(download_link.groups(1)[0]))
-        else:
-            raise Exception("Download link not found")
-
-    def search(self, what, cat="all"):
-        cat = "" if cat == "all" else f":category:{self.supported_categories[cat]}"
-        parser = self.HTMLParser(self.url)
-        current_page = 1
-        while True:
-            url = "{0}get-posts/keywords:{1}{2}/?page={3}".format(
-                self.url, what, cat, current_page
-            )
-            html = re.sub(r"\s+", " ", retrieve_url(url)).strip()
-            parser.feed(html)
-            if parser.noTorrents:
+    def search(self, what: str, cat: str = "all") -> None:
+        query = quote(unquote(what).strip())
+        cat_prefix = self.supported_categories.get(cat.lower(), "")
+        headers = {"Cookie": "tgok=1"}
+        for page in (1, 2):
+            page_url = f"{self.url}/get-posts/{cat_prefix}keywords:{query}/?page={page}"
+            webpage = retrieve_url(page_url, custom_headers=headers)
+            if not webpage or self._parse_page(webpage) < 50:
                 break
-            current_page += 1
-            # Always set a sleep(3) after each request to the search engine website, otherwise you might get banned by the search engine.
-            sleep(3)
