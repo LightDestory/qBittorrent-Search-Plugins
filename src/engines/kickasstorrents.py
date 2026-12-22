@@ -1,13 +1,19 @@
-# VERSION: 1.2
+# VERSION: 1.3
 # AUTHORS: LightDestory (https://github.com/LightDestory) and Snake
+# CONTRIBUTORS: Parallel detail magnet resolution & bounded pagination
 
+from concurrent.futures import ThreadPoolExecutor
+import html
 import re
-from time import sleep
+from urllib.parse import quote, unquote
+
 from helpers import retrieve_url
 from novaprinter import prettyPrinter
 
 
-class kickasstorrents(object):
+class kickasstorrents:
+    """qBittorrent search plugin for katcr.to with parallel magnet resolution."""
+
     url = "https://katcr.to/"
     name = "Kickasstorrents"
 
@@ -21,65 +27,58 @@ class kickasstorrents(object):
         "software": "apps",
     }
 
-    class HTMLParser:
-        def __init__(self, url):
-            self.url = url
-            self.noTorrents = False
+    _TR_RE = re.compile(r'<tr class="(?:odd|even)"\s*>.*?</tr>', re.S)
+    _ROW_RE = re.compile(
+        r'<div class="torrentname">.*?<a href="([^"]+)"\s+class="cellMainLink">\s*(.*?)\s*</a>'
+        r'.*?<td[^>]*>\s*([\d.,]+\s*(?:TB|GB|MB|KB))\s*</td>'
+        r'.*?<td class="green center">\s*([0-9,]+)\s*</td>'
+        r'.*?<td class="red lasttd center">\s*([0-9,]+)\s*</td>',
+        re.S,
+    )
+    _MAGNET_RE = re.compile(r'"(magnet:[^"]+)"')
 
-        def feed(self, html):
-            self.noTorrents = False
-            torrents = self.__findTorrents(html)
-            if len(torrents) == 0:
-                self.noTorrents = True
-                return
+    def download_torrent(self, info: str) -> None:
+        print(info + " " + info)
 
-        def __findTorrents(self, html):
-            # Find all TR nodes with class odd or even
-            trs = re.findall(r"<tr class=\"(?:odd|even)\"\s*>.*?</tr>", html, re.DOTALL)
-            for tr in trs:
-                url_titles = re.search(
-                    r'<div class="torrentname">.*?<a href="([^"]+)"\s+class="cellMainLink">\s*(.*?)\s*</a>.*?<td[^>]*>\s*([\d\.]+\s*(?:TB|GB|MB|KB))\s*</td>.*?<td class="green center">\s*(\d+)\s*</td>.*?<td class="red lasttd center">\s*(\d+)\s*</td>',
-                    tr,
-                    re.DOTALL,
-                )
-                if url_titles:
-                    detail_link = "{0}{1}".format(self.url, url_titles.group(1))
-                    download_link = self.__retrieve_download_link(detail_link)
-                    data = {
-                        "link": download_link,
-                        "name": url_titles.group(2),
-                        "size": url_titles.group(3).replace(",", ""),
-                        "seeds": url_titles.group(4).replace(",", ""),
-                        "leech": url_titles.group(5).replace(",", ""),
-                        "engine_url": self.url,
-                        "desc_link": detail_link,
-                    }
-                    prettyPrinter(data)
-                    sleep(1)
-            return trs
+    def _resolve_row(self, item: tuple[str, str, str, str, str]) -> dict[str, str] | None:
+        rel_href, title, size, seeds, leech = item
+        detail_link = f"{self.url}{rel_href.lstrip('/')}"
+        page_html = retrieve_url(detail_link)
+        m = self._MAGNET_RE.search(page_html) if page_html else None
+        if not m:
+            return None
+        return {
+            "link": m.group(1),
+            "name": html.unescape(title),
+            "size": size.replace(",", ""),
+            "seeds": seeds.replace(",", ""),
+            "leech": leech.replace(",", ""),
+            "engine_url": self.url,
+            "desc_link": detail_link,
+        }
 
-        def __retrieve_download_link(self, detail_link):
-            torrent_page = retrieve_url(detail_link)
-            magnet_match = re.search(r"\"(magnet:.*?)\"", torrent_page)
-            if magnet_match and magnet_match.groups():
-                return str(magnet_match.groups()[0])
-            else:
-                return "NotFound"
+    def search(self, what: str, cat: str = "all") -> None:
+        cat_slug = self.supported_categories.get(cat.lower(), "")
+        category = "" if not cat_slug else f"category/{cat_slug}/"
+        seen_links: set[str] = set()
 
-    def search(self, what, cat="all"):
-        parser = self.HTMLParser(self.url)
-        category = (
-            ""
-            if cat == "all"
-            else "category/{0}/".format(self.supported_categories[cat])
-        )
-        counter: int = 0
-        while True:
-            url = "{0}search/{1}/{2}{3}/".format(self.url, what, category, counter)
-            # Some replacements to format the html source
-            html = retrieve_url(url)
-            html = re.sub("<strong[^>]*>|</strong>", "", html)
-            parser.feed(html)
-            if parser.noTorrents:
+        query = quote(unquote(what).strip())
+        for counter in range(2):
+            search_url = f"{self.url}search/{query}/{category}{counter}/"
+            page = retrieve_url(search_url)
+            if not page:
                 break
-            counter += 1
+            cleaned = re.sub(r"<strong[^>]*>|</strong>", "", page)
+            rows: list[tuple[str, str, str, str, str]] = []
+            for tr in self._TR_RE.findall(cleaned):
+                m = self._ROW_RE.search(tr)
+                if m:
+                    rows.append((m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)))
+            if not rows:
+                break
+
+            with ThreadPoolExecutor(max_workers=10) as pool:
+                for res in pool.map(self._resolve_row, rows):
+                    if res is not None and res["link"] not in seen_links:
+                        seen_links.add(res["link"])
+                        prettyPrinter(res)
